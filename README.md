@@ -26,7 +26,7 @@ compiler-project/
 
 Built against llvm/torch-mlir commit `7d5b120fba`.
 
-## Implementation
+## Implementation v1 (First MLIR pass)
 
 The current version lists every op in an exported model. It does not compute memory yet.
 
