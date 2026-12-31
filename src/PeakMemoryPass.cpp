@@ -10,6 +10,8 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <optional>
+#include <algorithm>
+#include <vector>
 
 using namespace mlir;
 
@@ -17,7 +19,7 @@ namespace {
 
 // getTensorBytes()
 // - Calculate number of bytes using tensor shape and data type
-// - If shape or dtype is unknown, store nothing
+// - If shape or dtype is unknown, return nothing
 std::optional<int64_t> getTensorBytes(torch::Torch::BaseTensorType type) {
   if (!type.areAllSizesKnown() || !type.hasDtype())
     return std::nullopt;
@@ -52,13 +54,33 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PeakMemoryPass)
 
   StringRef getArgument() const final { return "torch-peak-memory"; }
-  StringRef getDescription() const final { return "Estimate peak inference memory (for now: tensor sizes)"; }
+  StringRef getDescription() const final { return "Estimate peak inference memory"; }
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
     llvm::errs() << "function @" << func.getName() << "\n";
 
-    int64_t inputBytes = 0, weightBytes = 0, activationBytes = 0;
+    // Only straight-line code (a single block) is supported
+    if (!llvm::hasSingleElement(func.getBody())) {
+      func.emitError("expected a function with exactly one block");
+      return signalPassFailure();
+    }
+
+    // Mark each op to its position in opIndex
+    std::vector<Operation *> ops;
+    DenseMap<Operation *, int> opIndex;
+
+    for (Operation &op : func.getBody().front()) {
+      if (op.getNumRegions() != 0) {
+        op.emitError("control flow is not supported");
+        return signalPassFailure();
+      }
+
+      opIndex[&op] = ops.size();
+      ops.push_back(&op);
+    }
+
+    int64_t inputBytes = 0, weightBytes = 0;
     int weightCount = 0, unknownCount = 0;
 
     // - HEre, function arguments are the model inputs.
@@ -68,7 +90,7 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
       if (!type){
         continue;
       }
-        
+
       if (std::optional<int64_t> bytes = getTensorBytes(type)){
         inputBytes += *bytes;
       } else {
@@ -76,12 +98,14 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
       }
     }
 
-    int index = 0;
+    // freedAfter[i]: bytes of the activations whose last use is op i.
+    std::vector<int64_t> freedAfter(ops.size(), 0);
+    int64_t liveBytes = 0, peakBytes = 0, totalBytes = 0;
+    int peakIndex = 0;
+    StringRef peakName = "none";
 
-    // use walk() to visit every op inside the function. I hate Lamda :]
-    func.walk([&](Operation *op) {
-      if (op == func.getOperation())
-        return;
+    for (int index = 0, end = ops.size(); index < end; ++index) {
+      Operation *op = ops[index];
 
       // Some Ops without their own definition are named "torch.operator";
       // the real name is stored in its attribute;
@@ -89,47 +113,74 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
       if (auto generic = dyn_cast<torch::Torch::OperatorOp>(op))
         name = generic.getName();
 
+      // 1) Allocate the results while the operands are still alive.
       for (Value result : op->getResults()) {
 
-        // Skip non-tensor outputs (Ints, lists and none) -> doesn't need memory allocation, skip
+        // Skip non-tensor outputs (ints, lists, none): no GPU tensor memory
         auto type = dyn_cast<torch::Torch::BaseTensorType>(result.getType());
         if (!type)
           continue;
 
-        // skip unknown dtype
         std::optional<int64_t> bytes = getTensorBytes(type);
+
+        // Unknown shape or dtype: warn and count the tensor
         if (!bytes) {
-          // Warning on unknown data types and count number of unknown types.
           op->emitWarning("unknown tensor size, not counted");
           ++unknownCount;
           continue;
         }
 
         // Literals are the weights and buffers stored in the model.
+        // They stay in memory for the whole run.
         if (isa<torch::Torch::ValueTensorLiteralOp>(op)) {
           weightBytes += *bytes;
           ++weightCount;
           continue;
         }
 
-        activationBytes += *bytes;
+        // The last use is the highest index among the ops that read it.
+        int lastUse = index;
+        for (Operation *user : result.getUsers())
+          lastUse = std::max(lastUse, opIndex.lookup(user));
+
+        freedAfter[lastUse] += *bytes;
+        liveBytes += *bytes;
+        totalBytes += *bytes;
+
         if (*bytes == 0)
           continue; // empty tensors would only add noise
 
-        llvm::errs() << "#" << index << " " << name << " [";
-        llvm::interleaveComma(type.getSizes(), llvm::errs());
-        llvm::errs() << "] " << llvm::format("%.2f", toMiB(*bytes)) << " MiB\n";
+        llvm::errs() << llvm::format("#%-4d %-48s", index, name.str().c_str())
+                     << llvm::format("%6.2f MiB  last use #%-4d", toMiB(*bytes),
+                                     lastUse)
+                     << llvm::format("  live %6.2f MiB\n", toMiB(liveBytes));
       }
-      ++index;
-    });
+
+      // 2) Record the peak bytes, index, and name
+      if (liveBytes > peakBytes) {
+        peakBytes = liveBytes;
+        peakIndex = index;
+        peakName = name;
+      }
+
+      // 3) Free the tensors that no later op needs
+      liveBytes -= freedAfter[index];
+    }
 
     llvm::errs() << "inputs:      " << llvm::format("%.2f", toMiB(inputBytes))
                  << " MiB\n"
                  << "weights:     " << llvm::format("%.2f", toMiB(weightBytes))
                  << " MiB in " << weightCount << " tensors\n"
-                 << "activations: "
-                 << llvm::format("%.2f", toMiB(activationBytes))
-                 << " MiB if nothing is ever freed\n"
+                 << "activations: " << llvm::format("%.2f", toMiB(peakBytes))
+                 << " MiB at the peak, op #" << peakIndex << " " << peakName
+                 << "\n"
+                 << "             ("
+                 << llvm::format("%.2f", toMiB(totalBytes))
+                 << " MiB if nothing were freed)\n"
+                 << "total peak:  "
+                 << llvm::format("%.2f",
+                                 toMiB(inputBytes + weightBytes + peakBytes))
+                 << " MiB\n"
                  << "unknown:     " << unknownCount << " tensors\n";
     markAllAnalysesPreserved();
   }
