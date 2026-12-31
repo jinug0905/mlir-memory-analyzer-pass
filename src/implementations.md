@@ -19,6 +19,7 @@ tensor sizes -> liveness -> peak memory
 | `src/peak-mem-opt.cpp` | command-line tool that loads the IR and runs passes |
 | `src/PeakMemoryPass.h` | declares `registerPeakMemoryPass()` |
 | `src/PeakMemoryPass.cpp` | the analysis |
+| `scripts/measure_cuda.py` | measures the same models on a GPU |
 
 ## 1. Export
 
@@ -205,8 +206,9 @@ all activations if nothing were freed, the total peak, and the number of unknown
   rewrite during export removes this information, so the pass always allocates a new result.
 - **Lists.** A tensor put in a `ListConstruct` has that op as its only user, so it is treated as dead
   there, although a later op such as `torch.cat` still reads it through the list.
-- **Memory outside the IR.** Temporary buffers inside kernels, allocator rounding and caching, and the
-  CUDA context are invisible to a graph analysis.
+- **Memory outside the IR.** Temporary buffers inside kernels are invisible to the pass, and they are
+  the main reason its peaks are lower than CUDA's (see [section 7](#7-comparison-with-cuda)). Allocator
+  rounding and caching and the CUDA context are not modeled either.
 - **Execution order.** The pass assumes ops run in the order of the IR and that a tensor is freed right
   after its last use. Eager Python frees a tensor when its last reference is dropped, which can be later.
 
@@ -222,10 +224,85 @@ all activations if nothing were freed, the total peak, and the number of unknown
 
 - **Peak activations:** for the same six models, the results matched a separate liveness calculation
   written in Python on the `torch.export` graph.
-- **Not done:** comparison with CUDA allocator measurements. Both checks above confirm the arithmetic
-  on the graph, not how much memory a GPU really uses.
+- **Real memory:** both checks above confirm the arithmetic on the graph. What a GPU really uses is
+  covered in the next section.
 
-## 7. Compared with the TorchScript version
+## 7. Comparison with CUDA
+
+### 7.1 How it is measured
+
+`scripts/measure_cuda.py` builds the same model and input shape as the export script and uses
+PyTorch's allocator counters:
+
+| Step | Purpose |
+|---|---|
+| `baseline = memory_allocated()` after moving model and input to the GPU | weights + input |
+| `reset_peak_memory_stats()` before the forward pass | start a new peak |
+| forward pass under `inference_mode()` | no autograd graph keeps activations alive |
+| `max_memory_allocated() - baseline` | peak activations |
+
+It runs the model twice, to see whether the first run includes one-time setup memory. With `--layers`,
+forward hooks on every layer without sublayers print `peak` (highest use while the layer ran) and
+`after` (use when it finished, while its input and output are both still referenced). So `after`
+corresponds to the pass's `live` column, and `peak - after` is temporary memory.
+
+Allocated memory is used on purpose. Reserved memory and `nvidia-smi` also count the allocator's cache.
+
+### 7.2 Results
+
+Batch 1, 224×224, MiB. RTX 4080 SUPER, PyTorch `2.17.0.dev20261222+cu132`.
+
+| Model | Weights + input: pass / CUDA | Peak activations: pass / CUDA |
+|---|---:|---:|
+| `alexnet` | 233.65 / 234.03 | 1.48 / 4.22 |
+| `mobilenet_v3_small` | 10.32 / 10.38 | 1.72 / 1.91 |
+| `resnet18` | 45.20 / 45.26 | 6.12 / 11.48 |
+| `resnet50` | 98.26 / 98.30 | 9.19 / 11.44 |
+| `resnet101` | 170.91 / 171.23 | 9.19 / 11.44 |
+| `vgg16` | 528.36 / 529.62 | 24.50 / 36.89 |
+
+The first and second runs gave identical peaks for all six. Weights and input differ by at most
+1.3 MiB, probably from the allocator rounding block sizes.
+
+The start of ResNet-18 next to the pass:
+
+| Layer | CUDA peak | CUDA after | Pass live | Difference |
+|---|---:|---:|---:|---|
+| `conv1` | 3.06 | 3.06 | 3.06 | none |
+| `bn1` | 6.12 | 6.12 | 6.12 | none |
+| `relu` | 3.06 | 3.06 | 6.12 | in place on the GPU |
+| `maxpool` | 5.36 | 3.83 | 3.83 | index buffer |
+
+### 7.3 Causes of the differences
+
+**Temporary memory in convolutions.** Single convolutions, measured on their own (one-off experiment),
+MiB:
+
+| Channels in → out, kernel, input size | Input | Weights | Temporary |
+|---|---:|---:|---:|
+| 64 → 64, 3×3, 224×224 | 12.25 | 0.14 | 12.39 |
+| 64 → 192, 5×5, 27×27 | 0.18 | 1.17 | 1.35 |
+| 512 → 512, 3×3, 7×7 | 0.10 | 9.00 | 10.10 |
+| 3 → 64, 7×7 stride 2, 224×224 | 0.57 | 0.04 | 0.00 |
+| 64 → 256, 1×1, 56×56 | 0.77 | 0.06 | 0.00 |
+| 576 → 576, 5×5 depthwise, 7×7 | 0.11 | 0.05 | 0.00 |
+
+"Input + weights" is often close but is not a formula: it depends on which kernel the backend picks
+(one 1×1 case, 2048 → 512, needed 2.11 MiB). Turning cuDNN off changes the numbers a lot (VGG16's peak
+goes from 36.89 to 142.88 MiB).
+
+**Index buffer in max pooling.** The extra memory equals one `int64` per output element: 1.53 MiB for
+ResNet-18's `1×64×56×56` output, and 6.12 MiB for VGG16's first pooling layer. The IR has no value
+for it.
+
+**In-place ReLU.** `ReLU(inplace=True)` allocates nothing on the GPU, while the pass counts a second
+tensor. This makes the pass too high at that point, although its overall peak is still too low.
+
+**Older measurements.** The TorchScript project measured with PyTorch 2.10. VGG16 (36.89) matches
+exactly, but AlexNet (8.19 then, 4.22 now) and MobileNetV3-small (8.14 then, 1.91 now) do not. The
+reason has not been investigated.
+
+## 8. Compared with the TorchScript version
 
 | TorchScript version | This version |
 |---|---|

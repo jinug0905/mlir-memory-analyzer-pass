@@ -17,8 +17,8 @@ torch dialect IR (.mlir)
 memory report
 ```
 
-> **Status:** work in progress. The estimates have **not yet been validated against CUDA
-> measurements**, and some memory sharing is not modeled yet (see [Limitations](#limitations)).
+> **Status:** work in progress. Compared with CUDA measurements, the weights match closely, but the
+> pass **underestimates peak activation memory** (see [Pass vs. CUDA](#pass-vs-cuda)).
 
 ## What it can do
 
@@ -45,18 +45,23 @@ total peak:  51.33 MiB
 unknown:     0 tensors
 ```
 
-Current estimates for some torchvision models (batch 1, 224×224, in MiB):
+## Pass vs. CUDA
 
-| Model | Weights | Peak activations | Total peak |
-|---|---:|---:|---:|
-| `alexnet` | 233.08 | 1.48 | 235.13 |
-| `mobilenet_v3_small` | 9.75 | 1.72 | 12.04 |
-| `resnet18` | 44.63 | 6.12 | 51.33 |
-| `resnet50` | 97.69 | 9.19 | 107.46 |
-| `resnet101` | 170.34 | 9.19 | 180.11 |
-| `vgg16` | 527.79 | 24.50 | 552.87 |
+Batch 1, 224×224, all values in MiB. CUDA numbers come from PyTorch's allocator
+(`torch.cuda.max_memory_allocated`) on an RTX 4080 SUPER with PyTorch `2.17.0.dev20261222+cu132`.
 
-Total peak = inputs (0.57) + weights + peak activations.
+| Model | Weights + input (pass) | Weights + input (CUDA) | Peak activations (pass) | Peak activations (CUDA) | Pass / CUDA |
+|---|---:|---:|---:|---:|---:|
+| `alexnet` | 233.65 | 234.03 | 1.48 | 4.22 | 35% |
+| `mobilenet_v3_small` | 10.32 | 10.38 | 1.72 | 1.91 | 90% |
+| `resnet18` | 45.20 | 45.26 | 6.12 | 11.48 | 53% |
+| `resnet50` | 98.26 | 98.30 | 9.19 | 11.44 | 80% |
+| `resnet101` | 170.91 | 171.23 | 9.19 | 11.44 | 80% |
+| `vgg16` | 528.36 | 529.62 | 24.50 | 36.89 | 66% |
+
+- **Weights and inputs** agree within 1.3 MiB.
+- **Activations** are lower in the pass, mainly because some ops use temporary memory while they run,
+  which never appears as a value in the IR (see [Findings](#where-cuda-uses-more-memory)).
 
 ## Setup
 
@@ -76,7 +81,7 @@ Developed and tested on Ubuntu 26.04 with:
 sudo apt install git cmake ninja-build clang lld ccache python3-dev python3-venv
 ```
 
-No GPU is needed. Building torch-mlir (which includes LLVM and MLIR) takes about 50 GB of disk space.
+The analysis needs no GPU; only the optional comparison with CUDA does. Building torch-mlir (which includes LLVM and MLIR) takes about 50 GB of disk space.
 
 ### 1. Get the sources
 
@@ -132,6 +137,18 @@ cmake --build build
 
 If torch-mlir is somewhere else, add `-DTORCH_MLIR_DIR=/path/to/torch-mlir` to the first command.
 
+### 5. CUDA environment (optional)
+
+Only needed to compare with real GPU memory. From the repository root, in a new terminal:
+
+```bash
+python3 -m venv cuda_venv
+source cuda_venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install --pre torch==2.17.0.dev20261222 torchvision==0.30.0.dev20261222 \
+  --index-url https://download.pytorch.org/whl/nightly/cu132
+```
+
 ## Usage
 
 Run these from the repository root.
@@ -154,6 +171,38 @@ build/peak-mem-opt --torch-peak-memory data/resnet18_b1.mlir -o /dev/null
 
 The report goes to stderr. `-o /dev/null` hides the unchanged IR that the tool would otherwise print.
 
+**3. Measure on the GPU** (with `cuda_venv`):
+
+```bash
+cuda_venv/bin/python scripts/measure_cuda.py --model resnet18
+cuda_venv/bin/python scripts/measure_cuda.py --model resnet18 --layers   # per layer
+```
+
+**4. Compare several models at once.** First export them:
+
+```bash
+T=$(realpath ../torch-mlir)
+for m in resnet18 resnet50 resnet101 alexnet vgg16 mobilenet_v3_small; do
+  PYTHONPATH=$T/build/tools/torch-mlir/python_packages/torch_mlir \
+    $T/mlir_venv/bin/python scripts/export_model.py --model $m
+done
+```
+
+Then print the pass and CUDA results side by side:
+
+```bash
+printf '%-20s %10s %10s %10s %10s\n' model pass-w+in cuda-w+in pass-act cuda-act
+for m in resnet18 resnet50 resnet101 alexnet vgg16 mobilenet_v3_small; do
+  p=$(build/peak-mem-opt --torch-peak-memory data/${m}_b1.mlir -o /dev/null 2>&1)
+  c=$(cuda_venv/bin/python scripts/measure_cuda.py --model $m)
+  pw=$(echo "$p" | awk '/^inputs:|^weights:/ {s+=$2} END {printf "%.2f", s}')
+  pa=$(echo "$p" | awk '/^activations:/ {print $2}')
+  cw=$(echo "$c" | awk '/^weights \+ input:/ {print $4}')
+  ca=$(echo "$c" | awk '/warmed up/ {print $4}')
+  printf '%-20s %10s %10s %10s %10s\n' $m $pw $cw $pa $ca
+done
+```
+
 ## Project structure
 
 ```text
@@ -162,14 +211,16 @@ compiler-project/
 │   ├── CMakeLists.txt             builds peak-mem-opt
 │   ├── scripts/
 │   │   ├── configure-torch-mlir.sh
-│   │   └── export_model.py        PyTorch model -> torch dialect IR
+│   │   ├── export_model.py        PyTorch model -> torch dialect IR
+│   │   └── measure_cuda.py        GPU memory of the same models
 │   ├── src/
 │   │   ├── implementations.md     implementation notes
 │   │   ├── PeakMemoryPass.h
 │   │   ├── PeakMemoryPass.cpp     the analysis pass
 │   │   └── peak-mem-opt.cpp       command-line tool that runs the pass
 │   ├── data/                      exported .mlir files (not in Git)
-│   └── build/                     build output (not in Git)
+│   ├── build/                     build output (not in Git)
+│   └── cuda_venv/                 CUDA PyTorch, optional (not in Git)
 └── torch-mlir/                    cloned separately (not in Git)
     ├── mlir_venv/
     └── build/
@@ -206,28 +257,39 @@ A `!torch.vtensor` in the torch dialect is a value that never changes, so `relu_
 
 As a result the IR **looks like** it needs more memory than eager PyTorch uses. For the first ReLU in
 ResNet-18, counting input and output separately gives 2 x 3.06 MiB (about 6.1 MiB), while eager mode
-holds only 3.06 MiB.
+holds only 3.06 MiB (the CUDA measurement confirms this).
 
 **For the analysis pass:** it has to account for this reuse, along with views such as `view`, or it
 will overestimate peak memory.
 
+### Where CUDA uses more memory
+
+Measured layer by layer with `scripts/measure_cuda.py --layers`:
+
+- **Convolutions** often need temporary memory. For many 3×3 and 5×5 convolutions it is about the size
+  of the input plus the weights: in VGG16, 24.50 + 12.39 = 36.89 MiB. Depthwise and most 1×1
+  convolutions needed none.
+- **Max pooling** allocates an index buffer while it runs (8 bytes per output element). In ResNet-18
+  that is 1.53 MiB on top of the 3.83 MiB it keeps.
+- **One-time setup** was not a factor: the first and the warmed-up runs gave identical peaks.
+
 ## Limitations
 
-- **Not validated yet.** No comparison with PyTorch's CUDA allocator has been made with this version.
+- **Activation peaks are underestimated**, by 10% to 65% on the models above.
+- **Temporary memory inside ops** (convolution work buffers, pooling indices) is not modeled.
 - **In-place ops and views** are counted as new allocations.
 - **Lists:** a tensor put in a list (as for `torch.cat`) is treated as dead once the list is built, so
   its memory is released too early and the peak can be underestimated.
-- **Only tensors in the IR are counted.** Library scratch space, allocator rounding and caching, and
-  the CUDA context are not modeled.
+- **Allocator behavior** (rounding, caching) and the CUDA context are not modeled.
 - **Static, straight-line graphs only:** shapes must be known, and control flow is rejected.
-- The export script handles **torchvision image models with a 224×224 input**.
+- The export and measurement scripts handle **torchvision image models with a 224×224 input**.
 
 ## Future work
 
-1. Compare the estimates with CUDA measurements (`torch.cuda.max_memory_allocated`), layer by layer.
-2. Handle views and aliasing, including in-place reuse.
+1. Handle views and aliasing, including in-place reuse.
+2. Model temporary memory: max pooling first (its rule is simple), then convolutions.
 3. Keep tensors alive while a list holds them.
-4. Accept other input shapes and user-defined models in the export script.
-5. Try more model families, such as transformers.
+4. Accept other input shapes and user-defined models in the scripts.
+5. Try more model families, such as transformers, and larger batch sizes.
 6. Add tests with small hand-written `.mlir` files.
 7. Write the per-op memory timeline to a file (for example JSON) so it can be plotted.
