@@ -1,6 +1,7 @@
-# Implementation v1 (First MLIR pass)
+# Implementation notes
 
-The current version lists every op in an exported model. It does not compute memory yet.
+How the analyzer works, from a PyTorch model to a memory report. For setup and usage, see the
+[README](../README.md).
 
 ```text
 PyTorch model
@@ -9,63 +10,62 @@ PyTorch model
 data/<model>_b<batch>.mlir                (torch dialect IR)
     |  build/peak-mem-opt --torch-peak-memory
     v
-list of ops
+tensor sizes -> liveness -> peak memory
 ```
 
-## Export
+| File | Role |
+|---|---|
+| `scripts/export_model.py` | PyTorch model to torch dialect IR |
+| `src/peak-mem-opt.cpp` | command-line tool that loads the IR and runs passes |
+| `src/PeakMemoryPass.h` | declares `registerPeakMemoryPass()` |
+| `src/PeakMemoryPass.cpp` | the analysis |
 
-`scripts/export_model.py` turns a torchvision model into torch dialect IR.
+## 1. Export
 
-- The model is created with `weights=None`, because memory depends on shapes and not on weight values.
-- `run_decompositions({})` rewrites the graph into the value form the IR requires (see [Findings](../README.md#findings)).
-- `decomposition_table={}` stops the importer from breaking ops into smaller ones.
-- Weight data is left out of the file (`large_resource_limit=16`). Weight shapes stay in the types.
+`scripts/export_model.py` does four things:
 
-## Tool and pass
+1. **Build the model** with `weights=None` and `eval()`. Memory depends on shapes, not on weight
+   values, so nothing is downloaded.
+2. **Trace it** with `torch.export.export`, which records one static graph for the given input shape.
+3. **Rewrite it** with `run_decompositions({})`. This turns in-place ops into ops that return new
+   values, as the IR requires (see [Findings](../README.md#findings)).
+4. **Import it** with torch-mlir's `fx.export_and_import`. `decomposition_table={}` stops the importer
+   from breaking ops into smaller ones.
 
-- **Tool** (`peak-mem-opt.cpp`): a small version of `mlir-opt`. It registers the `func` and `torch`
-  dialects, which is what lets MLIR read the IR, and registers the pass.
-- **Pass** (`PeakMemoryPass.cpp`): runs on each `func.func` and visits its ops with `walk()`.
-- Ops without their own definition appear as `torch.operator`, so the pass reads the real name from
-  the op's `name` attribute.
-- The pass only reads the IR, so it calls `markAllAnalysesPreserved()`.
+The text is written with `get_asm(large_resource_limit=16)`, which leaves weight data out of the file.
+Weight shapes stay in the types, which is all the analysis needs.
 
-## Build
+## 2. The IR
 
-- This repo is a standalone CMake project that uses the MLIR built inside `torch-mlir/build`, so the
-  versions match and the torch-mlir build is left as it is.
-- torch-mlir does not export CMake targets, so its libraries are linked by path. The torch dialect also
-  needs `MLIRCastInterfaces`, `MLIRDialectUtils` and `MLIRSparseTensorDialect`.
-- LLVM is built without C++ RTTI, so this project uses `-fno-rtti` too.
+The model becomes one function. Shortened from ResNet-18:
 
-## Running it
-
-Run these from the repository root.
-
-Export (with `torch-mlir/mlir_venv` active):
-
-```bash
-export PYTHONPATH="$PWD/../torch-mlir/build/tools/torch-mlir/python_packages/torch_mlir"
-python scripts/export_model.py --model resnet18
+```mlir
+func.func @main(%arg0: !torch.vtensor<[1,3,224,224],f32>) -> !torch.vtensor<[1,1000],f32> {
+  %0 = torch.vtensor.literal(...) : !torch.vtensor<[64,3,7,7],f32>   // a weight
+  %int2 = torch.constant.int 2                                       // not a tensor
+  %1 = torch.prim.ListConstruct %int2, %int2_0 : ... -> !torch.list<int>
+  %4 = torch.aten.conv2d %arg0, %0, ... -> !torch.vtensor<[1,64,112,112],f32>
+  ...
+}
 ```
 
-Build:
+Three properties make the analysis possible:
 
-```bash
-cmake -GNinja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_LINKER_TYPE=LLD
-cmake --build build
+- **Types carry shape and dtype**, so a tensor's size is known without running anything.
+- **SSA values** are defined once and never change, and each one keeps a list of its users.
+- **The function is one straight block**, so the order of ops is a valid execution order.
+
+Ops without their own definition in the dialect appear as `torch.operator`, with the real name in an
+attribute. ResNet-18's batch norm is one:
+
+```mlir
+%9:3 = torch.operator "torch.aten._native_batch_norm_legit_no_training"(...)
+         -> (!torch.vtensor<[1,64,112,112],f32>, !torch.vtensor<[0],f32>, !torch.vtensor<[0],f32>)
 ```
 
-Run:
+It returns three tensors. In inference mode the last two are empty.
 
-```bash
-build/peak-mem-opt --torch-peak-memory data/resnet18_b1.mlir -o /dev/null
-```
-
-## Result for ResNet-18
-
-459 ops in total:
+ResNet-18 has 459 ops, and most of them do not compute tensors:
 
 | Op | Count |
 |---|---:|
@@ -79,9 +79,160 @@ build/peak-mem-opt --torch-peak-memory data/resnet18_b1.mlir -o /dev/null
 | `view`, `max_pool2d`, `linear`, `adaptive_avg_pool2d` | 1 each |
 | `func.return` | 1 |
 
-## Not done yet
+## 3. Tool and build
 
-1. Compute tensor sizes and count weights separately.
-2. Run liveness analysis and report peak memory.
-3. Handle views and in-place reuse.
-4. Compare against measurements from PyTorch's CUDA allocator.
+**Tool.** `peak-mem-opt` is a small version of `mlir-opt` built on `MlirOptMain`. It registers the
+`func` and `torch` dialects, which is what lets MLIR parse the IR, and registers the pass.
+
+**Build.**
+
+- This repo is a standalone CMake project that uses the MLIR built inside `torch-mlir/build`, so the
+  versions match and the torch-mlir build is left as it is.
+- torch-mlir does not export CMake targets, so its libraries are linked by path. The torch dialect also
+  needs `MLIRCastInterfaces`, `MLIRDialectUtils` and `MLIRSparseTensorDialect`.
+- LLVM is built without C++ RTTI, so this project uses `-fno-rtti` too.
+
+## 4. The pass
+
+`PeakMemoryPass` is an `OperationPass<func::FuncOp>` with the command-line name `torch-peak-memory`. It
+only reads the IR, so it ends with `markAllAnalysesPreserved()`.
+
+### 4.1 Checks and numbering
+
+The pass first rejects what it cannot analyze: a function with more than one block, or an op with a
+nested region (control flow).
+
+It then numbers the ops in block order:
+
+```text
+ops      index -> op
+opIndex  op    -> index
+```
+
+No sorting is needed. MLIR requires every value to be defined before it is used, so inside a single
+block the existing order is already a topological order.
+
+### 4.2 Tensor sizes
+
+`getTensorBytes` computes:
+
+```text
+bytes = number of elements x bytes per element
+```
+
+- Bytes per element is the bit width rounded up to whole bytes, so `i1` (bool) takes 1 byte, as in
+  PyTorch.
+- A complex type counts both parts.
+- If any dimension or the dtype is unknown, the function returns `std::nullopt`. The pass then emits a
+  warning and counts the tensor as unknown, so a missing size never makes the total look smaller
+  without notice.
+
+Example: a `[1,64,112,112]` tensor of `f32` is 802,816 elements x 4 bytes = 3.06 MiB.
+
+Ints, floats, lists and `none` are not tensor types and are not counted. They are small host-side
+values, not GPU tensor memory.
+
+### 4.3 Three kinds of memory
+
+| Kind | How it is recognized | Lifetime |
+|---|---|---|
+| Inputs | function arguments | whole run |
+| Weights and buffers | results of `torch.vtensor.literal` | whole run |
+| Activations | every other tensor result | from its op to its last use |
+
+```text
+total peak = inputs + weights + peak activations
+```
+
+Only activations take part in liveness.
+
+### 4.4 Liveness
+
+The last use of a value is the highest index among its users:
+
+```cpp
+int lastUse = index;
+for (Operation *user : result.getUsers())
+  lastUse = std::max(lastUse, opIndex.lookup(user));
+```
+
+- MLIR keeps the users of every value, so no backward pass over the graph is needed.
+- A result that nothing reads dies at the op that creates it.
+- The model output is used by `func.return`, the last op, so it stays alive until the end.
+
+The pass does not store one entry per tensor. It only adds the tensor's size to `freedAfter[lastUse]`,
+the number of bytes that die at that op.
+
+### 4.5 Finding the peak
+
+For each op, in order:
+
+1. **Allocate** every tensor result (`liveBytes += bytes`).
+2. **Record** `liveBytes`, the index and the op name if this is a new peak.
+3. **Free** `freedAfter[index]`.
+
+Allocating before freeing matters: while an op runs, its inputs and outputs both exist.
+
+The start of ResNet-18, in MiB:
+
+| Op | Allocates | Live at peak check | Frees | Left after |
+|---|---|---:|---|---:|
+| #12 conv | 3.06 | 3.06 | nothing | 3.06 |
+| #19 batch norm | 3.06 | **6.12** | conv, 3.06 | 3.06 |
+| #20 relu | 3.06 | 6.12 | batch norm, 3.06 | 3.06 |
+| #34 max pool | 0.77 | 3.83 | relu, 3.06 | 0.77 |
+
+The whole analysis visits each op once and each use of an activation once, so it is linear in the size
+of the graph.
+
+### 4.6 Reading the report
+
+Each non-empty activation gets one line:
+
+```text
+#19   torch.aten._native_batch_norm_legit_no_training   3.06 MiB  last use #20    live   6.12 MiB
+ |                        |                                 |               |                |
+ op index              op name                             size       where it dies   live right after allocating it
+```
+
+The summary lists inputs, weights, peak activations (with the op where the peak happens), the sum of
+all activations if nothing were freed, the total peak, and the number of unknown tensors.
+
+## 5. Known gaps
+
+- **Views.** `view` shares its input's memory, but the pass allocates it again.
+- **In-place reuse.** Eager PyTorch models often overwrite a tensor (`ReLU(inplace=True)`, `+=`). The
+  rewrite during export removes this information, so the pass always allocates a new result.
+- **Lists.** A tensor put in a `ListConstruct` has that op as its only user, so it is treated as dead
+  there, although a later op such as `torch.cat` still reads it through the list.
+- **Memory outside the IR.** Temporary buffers inside kernels, allocator rounding and caching, and the
+  CUDA context are invisible to a graph analysis.
+- **Execution order.** The pass assumes ops run in the order of the IR and that a tensor is freed right
+  after its last use. Eager Python frees a tensor when its last reference is dropped, which can be later.
+
+## 6. Verification
+
+- **Weights:** for AlexNet, MobileNetV3-small, ResNet-18, ResNet-50, ResNet-101 and VGG16 the reported
+  weight size equals PyTorch's parameters plus buffers (leaving out `num_batches_tracked`, which is not
+  used in inference). To check ResNet-18:
+
+  ```bash
+  python -c "import torchvision; m=torchvision.models.resnet18(); print(sum(t.numel()*t.element_size() for n,t in m.state_dict().items() if not n.endswith('num_batches_tracked'))/2**20)"
+  ```
+
+- **Peak activations:** for the same six models, the results matched a separate liveness calculation
+  written in Python on the `torch.export` graph.
+- **Not done:** comparison with CUDA allocator measurements. Both checks above confirm the arithmetic
+  on the graph, not how much memory a GPU really uses.
+
+## 7. Compared with the TorchScript version
+
+| TorchScript version | This version |
+|---|---|
+| `torch.jit.trace` | `torch.export` + FxImporter |
+| shape propagation run by the analyzer | shapes already in the types |
+| `named_parameters` and `named_buffers` | `torch.vtensor.literal` results |
+| `topo` and `nodeIdx` | `ops` and `opIndex` |
+| `compute_last_use_indices` | `getUsers()` |
+| `liveSet` | `freedAfter` |
+| unknown shapes skipped silently | warning and an unknown count |
