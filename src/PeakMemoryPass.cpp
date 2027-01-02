@@ -47,7 +47,89 @@ std::optional<int64_t> getTensorBytes(torch::Torch::BaseTensorType type) {
   return elements * static_cast<int64_t>(llvm::divideCeil(bits, 8u));
 }
 
+// toMiB()
 double toMiB(int64_t bytes) { return bytes / (1024.0 * 1024.0); }
+
+// getTorchName()
+// - return real name of Ops from its attribute
+// - Some Ops without their own definition are named "torch.operator"
+StringRef getTorchName(Operation *op) {
+  if (auto generic = dyn_cast<torch::Torch::OperatorOp>(op))
+    return generic.getName();
+  return op->getName().getStringRef();
+}
+
+// isViewOp()
+// - These ops that never allocate.Results just point into their operand's memory.
+// - (reshape is left out on purpose, because it sometimes copies)
+bool isViewOp(Operation *op) {
+  return llvm::is_contained(
+      {"torch.aten.view", "torch.aten.permute", "torch.aten.transpose.int",
+       "torch.aten.select.int", "torch.aten.slice.Tensor",
+       "torch.aten.unsqueeze", "torch.aten.squeeze.dim", "torch.aten.expand",
+       "torch.aten.split.Tensor", "torch.aten.split_with_sizes",
+       "torch.aten.chunk", "torch.aten.unbind.int", "torch.prim.ListUnpack"},
+      getTorchName(op));
+}
+
+// isInPlaceCandidate()
+// - These ops often run in place by Pytorch eager mode
+// - option on like (inplace=True, +=).
+bool isInPlaceCandidate(Operation *op) {
+  return llvm::is_contained(
+      {"torch.aten.relu", "torch.aten.add.Tensor", "torch.aten.hardswish",
+       "torch.aten.hardsigmoid", "torch.aten.hardtanh", "torch.aten.silu"},
+      getTorchName(op));
+}
+
+// findMemoryOwner()
+// Trace back to the value that owns the memory
+
+// %x = conv(...)        <- owns the memory
+// %y = view(%x)
+// %z = transpose(%y)    findMemoryOwner(%z) returns %x
+Value findMemoryOwner(Value value, const DenseSet<Operation *> &sharing) {
+  while (Operation *def = value.getDefiningOp()) {
+    if (!sharing.contains(def))
+      break;
+    value = def->getOperand(0);
+  }
+  return value;
+}
+
+// findLastUse()
+// last op that needs this value's memory
+
+// findLastUse(%a, 5)
+//  user #6 view (shares)        -> 6, follow %b
+//    user #7 transpose (shares) -> 7, follow %c
+//      user #9 mm (new memory)  -> 9, stop
+// returns 9
+int findLastUse(Value value, int lastUse,
+                const DenseMap<Operation *, int> &opIndex,
+                const DenseSet<Operation *> &sharing) {
+
+  for (Operation *user : value.getUsers()) {
+    lastUse = std::max(lastUse, opIndex.lookup(user));
+
+    // passesOn: can this user's results still reach value's memory?
+    // 1. user puts the value in a list.
+    // 2. user shares memory, and it's this value's memory.
+
+    //  %l = ListConstruct(%a, %b),             asking %a -> true  (the list holds %a)
+    //  %r = add(%a, %b) (reuse-inplace=true),  asking %a -> true  (%r reuses %a)
+    //  %r = add(%a, %b) (reuse-inplace=true),  asking %b -> false (%b is only read)
+    //  %y = mm(%a, %w),                        asking %a -> false (%y is new memory)
+    bool passesOn = isa<torch::Torch::PrimListConstructOp>(user) ||
+                    (sharing.contains(user) && user->getOperand(0) == value);
+    if (passesOn){
+      for (Value result : user->getResults()){
+        lastUse = findLastUse(result, lastUse, opIndex, sharing);
+      }
+    }
+  }
+  return lastUse;
+}
 
 // Peak Memory pass structure
 struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::FuncOp>> {
@@ -55,6 +137,17 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
 
   StringRef getArgument() const final { return "torch-peak-memory"; }
   StringRef getDescription() const final { return "Estimate peak inference memory"; }
+
+  // default constructor
+  PeakMemoryPass() = default;
+
+  // copy constructor
+  PeakMemoryPass(const PeakMemoryPass &other) : PassWrapper(other) {}
+
+  Option<bool> reuseInplace{
+      *this, "reuse-inplace",
+      llvm::cl::desc("Let relu, add, ... overwrite an input that dies there"),
+      llvm::cl::init(false)};
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
@@ -98,6 +191,35 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
       }
     }
 
+    // Collects ops that need no new memory. where already exists
+    // Views always and in-place
+    DenseSet<Operation *> sharing;
+    int reusedCount = 0;
+
+    for (int index = 0, end = ops.size(); index < end; ++index) {
+      Operation *op = ops[index];
+      if (isViewOp(op)) {
+        sharing.insert(op);
+        continue;
+      }
+      if (!reuseInplace || !isInPlaceCandidate(op))
+        continue;
+
+      // op can overwrite its first operand only if all hold
+      //  same type  - input and result match in shape and dtype
+      //  activation - an op made the memory (not a model input or weight)
+      //  dead after - nothing uses the memory after this op
+      Value input = op->getOperand(0);
+      Value owner = findMemoryOwner(input, sharing);
+      Operation *def = owner.getDefiningOp();
+
+      if (input.getType() == op->getResult(0).getType() && def &&
+          isa<torch::Torch::BaseTensorType>(owner.getType()) &&
+          !isa<torch::Torch::ValueTensorLiteralOp>(def) &&
+          findLastUse(owner, 0, opIndex, sharing) == index)
+        sharing.insert(op);
+    }
+
     // freedAfter[i]: bytes of the activations whose last use is op i.
     std::vector<int64_t> freedAfter(ops.size(), 0);
     int64_t liveBytes = 0, peakBytes = 0, totalBytes = 0;
@@ -107,11 +229,7 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
     for (int index = 0, end = ops.size(); index < end; ++index) {
       Operation *op = ops[index];
 
-      // Some Ops without their own definition are named "torch.operator";
-      // the real name is stored in its attribute;
-      StringRef name = op->getName().getStringRef();
-      if (auto generic = dyn_cast<torch::Torch::OperatorOp>(op))
-        name = generic.getName();
+      StringRef name = getTorchName(op);
 
       // 1) Allocate the results while the operands are still alive.
       for (Value result : op->getResults()) {
@@ -130,6 +248,12 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
           continue;
         }
 
+        // Views and in-place results allocate nothing.
+        if (sharing.contains(op)) {
+          ++reusedCount;
+          continue;
+        }
+
         // Literals are the weights and buffers stored in the model.
         // They stay in memory for the whole run.
         if (isa<torch::Torch::ValueTensorLiteralOp>(op)) {
@@ -139,9 +263,7 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
         }
 
         // The last use is the highest index among the ops that read it.
-        int lastUse = index;
-        for (Operation *user : result.getUsers())
-          lastUse = std::max(lastUse, opIndex.lookup(user));
+        int lastUse = findLastUse(result, index, opIndex, sharing);
 
         freedAfter[lastUse] += *bytes;
         liveBytes += *bytes;
@@ -181,6 +303,8 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
                  << llvm::format("%.2f",
                                  toMiB(inputBytes + weightBytes + peakBytes))
                  << " MiB\n"
+                 << "reused:      " << reusedCount
+                 << " tensors needed no new memory\n"
                  << "unknown:     " << unknownCount << " tensors\n";
     markAllAnalysesPreserved();
   }
