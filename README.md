@@ -25,6 +25,9 @@ memory report
 - Compute the size of every tensor from its static shape and dtype.
 - Separate **inputs**, **weights** (including buffers) and **activations**.
 - Run **liveness analysis**: find the last op that uses each activation.
+- Let **views** share their input's memory, and optionally model **in-place reuse**
+  (`reuse-inplace=true`).
+- Add the **temporary memory** that max pooling uses while it runs.
 - Report the **peak activation memory**, the op where it happens, and the total peak.
 - Warn about tensors with unknown shape or dtype instead of silently skipping them.
 
@@ -36,12 +39,14 @@ function @main
 #19   torch.aten._native_batch_norm_legit_no_training   3.06 MiB  last use #20    live   6.12 MiB
 #20   torch.aten.relu                                   3.06 MiB  last use #34    live   6.12 MiB
 #34   torch.aten.max_pool2d                             0.77 MiB  last use #77    live   3.83 MiB
+#34   torch.aten.max_pool2d                             1.53 MiB  temporary       live   5.36 MiB
 ...
 inputs:      0.57 MiB
 weights:     44.63 MiB in 102 tensors
 activations: 6.12 MiB at the peak, op #19 torch.aten._native_batch_norm_legit_no_training
              (31.40 MiB if nothing were freed)
 total peak:  51.33 MiB
+reused:      1 tensors needed no new memory
 unknown:     0 tensors
 ```
 
@@ -49,19 +54,38 @@ unknown:     0 tensors
 
 Batch 1, 224×224, all values in MiB. CUDA numbers come from PyTorch's allocator
 (`torch.cuda.max_memory_allocated`) on an RTX 4080 SUPER with PyTorch `2.17.0.dev20261222+cu132`.
+"Pass" and "Pass (in-place)" are peak activations without and with `reuse-inplace=true`. The latter
+follows how these torchvision networks run (activations such as ReLU work in place), although it is not
+always nearer to CUDA while convolution memory is missing.
 
-| Model | Weights + input (pass) | Weights + input (CUDA) | Peak activations (pass) | Peak activations (CUDA) | Pass / CUDA |
+| Model | Weights + input: pass / CUDA | Pass | Pass (in-place) | CUDA | In-place / CUDA |
 |---|---:|---:|---:|---:|---:|
-| `alexnet` | 233.65 | 234.03 | 1.48 | 4.22 | 35% |
-| `mobilenet_v3_small` | 10.32 | 10.38 | 1.72 | 1.91 | 90% |
-| `resnet18` | 45.20 | 45.26 | 6.12 | 11.48 | 53% |
-| `resnet50` | 98.26 | 98.30 | 9.19 | 11.44 | 80% |
-| `resnet101` | 170.91 | 171.23 | 9.19 | 11.44 | 80% |
-| `vgg16` | 528.36 | 529.62 | 24.50 | 36.89 | 66% |
+| `alexnet` | 233.65 / 234.03 | 1.48 | 1.27 | 4.22 | 30% |
+| `mobilenet_v3_small` | 10.32 / 10.38 | 1.72 | 1.72 | 1.91 | 90% |
+| `resnet18` | 45.20 / 45.26 | 6.12 | 6.12 | 11.48 | 53% |
+| `resnet50` | 98.26 / 98.30 | 9.19 | 9.19 | 11.44 | 80% |
+| `resnet101` | 170.91 / 171.23 | 9.19 | 9.19 | 11.44 | 80% |
+| `vgg16` | 528.36 / 529.62 | 24.50 | 24.50 | 36.89 | 66% |
 
 - **Weights and inputs** agree within 1.3 MiB.
-- **Activations** are lower in the pass, mainly because some ops use temporary memory while they run,
-  which never appears as a value in the IR (see [Findings](#where-cuda-uses-more-memory)).
+- **Activations** are lower in the pass, mainly because convolutions use temporary memory while they
+  run, which never appears as a value in the IR (see [Findings](#where-cuda-uses-more-memory)).
+
+### Compared with my earlier analyzer
+
+Peak activations in MiB. The earlier numbers are the ones its README reports; CUDA is the measurement
+above.
+
+| Model | TorchScript analyzer | This pass (in-place) | CUDA |
+|---|---:|---:|---:|
+| `alexnet` | 233.08 | 1.27 | 4.22 |
+| `mobilenet_v3_small` | 9.75 | 1.72 | 1.91 |
+| `resnet50` | 97.69 | 9.19 | 11.44 |
+| `resnet101` | 170.34 | 9.19 | 11.44 |
+| `vgg16` | 527.79 | 24.50 | 36.89 |
+
+The earlier analyzer counted weights as activations, so its activation peak came out about the size of
+the weights. In the torch dialect, weights are `torch.vtensor.literal` ops and are easy to separate.
 
 ## Setup
 
@@ -171,6 +195,12 @@ build/peak-mem-opt --torch-peak-memory data/resnet18_b1.mlir -o /dev/null
 
 The report goes to stderr. `-o /dev/null` hides the unchanged IR that the tool would otherwise print.
 
+To let ops such as ReLU and add overwrite an input that is not used again:
+
+```bash
+build/peak-mem-opt --torch-peak-memory="reuse-inplace=true" data/resnet18_b1.mlir -o /dev/null
+```
+
 **3. Measure on the GPU** (with `cuda_venv`):
 
 ```bash
@@ -191,15 +221,17 @@ done
 Then print the pass and CUDA results side by side:
 
 ```bash
-printf '%-20s %10s %10s %10s %10s\n' model pass-w+in cuda-w+in pass-act cuda-act
+printf '%-20s %10s %10s %10s %10s %10s\n' model pass-w+in cuda-w+in pass-act pass-inpl cuda-act
 for m in resnet18 resnet50 resnet101 alexnet vgg16 mobilenet_v3_small; do
   p=$(build/peak-mem-opt --torch-peak-memory data/${m}_b1.mlir -o /dev/null 2>&1)
+  r=$(build/peak-mem-opt --torch-peak-memory="reuse-inplace=true" data/${m}_b1.mlir -o /dev/null 2>&1)
   c=$(cuda_venv/bin/python scripts/measure_cuda.py --model $m)
   pw=$(echo "$p" | awk '/^inputs:|^weights:/ {s+=$2} END {printf "%.2f", s}')
   pa=$(echo "$p" | awk '/^activations:/ {print $2}')
+  ra=$(echo "$r" | awk '/^activations:/ {print $2}')
   cw=$(echo "$c" | awk '/^weights \+ input:/ {print $4}')
   ca=$(echo "$c" | awk '/warmed up/ {print $4}')
-  printf '%-20s %10s %10s %10s %10s\n' $m $pw $cw $pa $ca
+  printf '%-20s %10s %10s %10s %10s %10s\n' $m $pw $cw $pa $ra $ca
 done
 ```
 
@@ -259,8 +291,9 @@ As a result the IR **looks like** it needs more memory than eager PyTorch uses. 
 ResNet-18, counting input and output separately gives 2 x 3.06 MiB (about 6.1 MiB), while eager mode
 holds only 3.06 MiB (the CUDA measurement confirms this).
 
-**For the analysis pass:** it has to account for this reuse, along with views such as `view`, or it
-will overestimate peak memory.
+**For the analysis pass:** views always share memory. In-place reuse is an assumption about the
+original eager model, so it is an option, `reuse-inplace=true`. On ResNet-18 it leaves the peak at
+6.12 MiB but lowers the sum of all activations from 31.40 to 19.72 MiB.
 
 ### Where CUDA uses more memory
 
@@ -268,28 +301,56 @@ Measured layer by layer with `scripts/measure_cuda.py --layers`:
 
 - **Convolutions** often need temporary memory. For many 3×3 and 5×5 convolutions it is about the size
   of the input plus the weights: in VGG16, 24.50 + 12.39 = 36.89 MiB. Depthwise and most 1×1
-  convolutions needed none.
+  convolutions needed none. The pass does not model this yet.
 - **Max pooling** allocates an index buffer while it runs (8 bytes per output element). In ResNet-18
-  that is 1.53 MiB on top of the 3.83 MiB it keeps.
+  that is 1.53 MiB on top of the 3.83 MiB it keeps. The pass models this, and its 5.36 MiB matches
+  CUDA, as do the three pooling layers of AlexNet.
 - **One-time setup** was not a factor: the first and the warmed-up runs gave identical peaks.
 
 ## Limitations
 
-- **Activation peaks are underestimated**, by 10% to 65% on the models above.
-- **Temporary memory inside ops** (convolution work buffers, pooling indices) is not modeled.
-- **In-place ops and views** are counted as new allocations.
-- **Lists:** a tensor put in a list (as for `torch.cat`) is treated as dead once the list is built, so
-  its memory is released too early and the peak can be underestimated.
+- **Activation peaks are underestimated**, by 10% to 70% on the models above (with in-place reuse).
+- **Temporary memory** is modeled only for `max_pool2d`, not for convolutions.
+- **Views and in-place ops** are recognized from hand-written lists of op names. `reshape` is always
+  counted as a new tensor, although it often shares memory.
+- **In-place reuse is assumed**, not read from the model: export removes that information.
 - **Allocator behavior** (rounding, caching) and the CUDA context are not modeled.
 - **Static, straight-line graphs only:** shapes must be known, and control flow is rejected.
 - The export and measurement scripts handle **torchvision image models with a 224×224 input**.
 
 ## Future work
 
-1. Handle views and aliasing, including in-place reuse.
-2. Model temporary memory: max pooling first (its rule is simple), then convolutions.
-3. Keep tensors alive while a list holds them.
-4. Accept other input shapes and user-defined models in the scripts.
-5. Try more model families, such as transformers, and larger batch sizes.
-6. Add tests with small hand-written `.mlir` files.
-7. Write the per-op memory timeline to a file (for example JSON) so it can be plotted.
+1. Model temporary memory in convolutions (see the notes below).
+2. Accept other input shapes and user-defined models in the scripts.
+3. Try more model families, such as transformers, and larger batch sizes.
+4. Add tests with small hand-written `.mlir` files.
+5. Write the per-op memory timeline to a file (for example JSON) so it can be plotted.
+
+### Notes on convolution memory
+
+This is the largest gap left: the CUDA peaks of ResNet-18 (`layer4.1.conv2`) and AlexNet
+(`features.8`) are both at convolutions.
+
+What the measurements so far suggest, on an RTX 4080 SUPER with cuDNN:
+
+| Convolution | Temporary memory |
+|---|---|
+| many 3×3 and 5×5 with multiple channels | about input + weights |
+| depthwise, most 1×1, and the first 7×7 of ResNet | none |
+
+It is not a single formula:
+
+- Some cases do not fit, for example a 2048 → 512 1×1 convolution that needed 2.11 MiB.
+- The amount depends on the kernel the backend picks. Turning cuDNN off raises VGG16's peak from 36.89
+  to 142.88 MiB.
+- Other GPUs, PyTorch or cuDNN versions, batch sizes and input shapes may behave differently.
+
+Possible approaches:
+
+1. **Rule of thumb:** add input + weights for non-depthwise 3×3 and 5×5 convolutions. Simple, but it
+   needs checking against every layer of each model.
+2. **Measured table:** run each distinct convolution (channels, kernel, stride, groups, input size) on
+   the target GPU and let the pass read the result. Closer to reality, but it needs a GPU and only
+   holds for that setup.
+3. **Upper and lower bound:** report the peak both without and with the rule of thumb, so the
+   uncertainty is visible.

@@ -131,6 +131,25 @@ int findLastUse(Value value, int lastUse,
   return lastUse;
 }
 
+// getTempBytes()
+// - Memory an op uses only while it runs for temp space
+// - It appears nowhere in the IR.
+int64_t getTempBytes(Operation *op) {
+  // On CUDA, max_pool2d also builds the position of every maximum
+  // (int64, 8 bytes per output element), even though it returns only values.
+  if (getTorchName(op) != "torch.aten.max_pool2d")
+    return 0;
+
+  auto type = dyn_cast<torch::Torch::BaseTensorType>(op->getResult(0).getType());
+  if (!type || !type.areAllSizesKnown())
+    return 0;
+
+  int64_t elements = 1;
+  for (int64_t size : type.getSizes())
+    elements *= size;
+  return elements * 8;
+}
+
 // Peak Memory pass structure
 struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PeakMemoryPass)
@@ -278,9 +297,16 @@ struct PeakMemoryPass : public PassWrapper<PeakMemoryPass, OperationPass<func::F
                      << llvm::format("  live %6.2f MiB\n", toMiB(liveBytes));
       }
 
-      // 2) Record the peak bytes, index, and name
-      if (liveBytes > peakBytes) {
-        peakBytes = liveBytes;
+      // 2) Record the peak bytes, index, name, and Temporary memory if exist
+      int64_t tempBytes = getTempBytes(op);
+      if (tempBytes > 0)
+        llvm::errs() << llvm::format("#%-4d %-48s", index, name.str().c_str())
+                     << llvm::format("%6.2f MiB  temporary     ", toMiB(tempBytes))
+                     << llvm::format("  live %6.2f MiB\n",
+                                     toMiB(liveBytes + tempBytes));
+
+      if (liveBytes + tempBytes > peakBytes) {
+        peakBytes = liveBytes + tempBytes;
         peakIndex = index;
         peakName = name;
       }
